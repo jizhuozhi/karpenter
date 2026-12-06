@@ -286,6 +286,7 @@ func ExpectCleanedUp(ctx context.Context, c client.Client) {
 		&testv1alpha1.TestNodeClass{},
 		&v1.NodeClaim{},
 		&v1alpha1.NodeOverlay{},
+		&v1alpha1.SchedulerSimulationConfiguration{},
 		&resourcev1.ResourceClaim{},
 		&resourcev1.ResourceClaimTemplate{},
 	} {

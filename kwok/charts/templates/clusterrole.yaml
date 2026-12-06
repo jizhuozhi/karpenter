@@ -30,7 +30,7 @@ metadata:
 rules:
   # Read
   - apiGroups: ["karpenter.sh"]
-    resources: ["nodepools", "nodepools/status", "nodeclaims", "nodeclaims/status", "nodeoverlays", "nodeoverlays/status"]
+    resources: ["nodepools", "nodepools/status", "nodeclaims", "nodeclaims/status", "nodeoverlays", "nodeoverlays/status", "schedulersimulationconfigurations"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["autoscaling.x-k8s.io"]
     resources: ["capacitybuffers", "capacitybuffers/status"]

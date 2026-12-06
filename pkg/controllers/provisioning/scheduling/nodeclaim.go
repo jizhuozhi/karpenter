@@ -49,6 +49,7 @@ type NodeClaim struct {
 	topology             *Topology
 	daemonOverheadGroups []DaemonOverheadGroup
 	hostname             string
+	externalFilter       func(context.Context, *corev1.Pod, *NodeClaim, scheduling.Requirements, cloudprovider.InstanceTypes, bool) (scheduling.Requirements, cloudprovider.InstanceTypes, error)
 
 	// We store the reserved offerings rather than appending reservation ID labels for two reasons:
 	// - We need to release any reservations that were made in previous iterations and are no longer compatible with the
@@ -108,6 +109,7 @@ func NewNodeClaim(
 		groupsForNodeClaim[i] = DaemonOverheadGroup{
 			InstanceTypes:  g.InstanceTypes,
 			DaemonOverhead: g.DaemonOverhead,
+			DaemonPods:     g.DaemonPods,
 			HostPortUsage:  g.HostPortUsage.DeepCopy(),
 		}
 	}
@@ -247,6 +249,12 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 		})
 		if len(remaining) == 0 {
 			return nil, nil, nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
+		}
+	}
+	if n.externalFilter != nil {
+		nodeClaimRequirements, remaining, err = n.externalFilter(ctx, pod, n, nodeClaimRequirements, remaining, relaxMinValues)
+		if err != nil {
+			return nil, nil, nil, nil, err
 		}
 	}
 	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements)

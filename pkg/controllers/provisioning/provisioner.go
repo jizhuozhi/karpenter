@@ -59,6 +59,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
+	"sigs.k8s.io/karpenter/pkg/scheduling/simulation"
 	"sigs.k8s.io/karpenter/pkg/utils/daemonset"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
@@ -339,6 +340,20 @@ func (p *Provisioner) NewScheduler(
 	pods, volumeReqs, err := p.getVolumeTopologyRequirements(ctx, pods)
 	if err != nil {
 		return nil, fmt.Errorf("getting volume topology requirements, %w", err)
+	}
+
+	// The external scheduler owns the original pod constraints. Capture them before
+	// the built-in simulator injects defaults or relaxes preferences.
+	if options.FromContext(ctx).FeatureGates.SchedulerSimulation {
+		external, err := simulation.NewClient(ctx, p.kubeClient)
+		if err != nil {
+			return nil, fmt.Errorf("loading scheduler simulation configurations, %w", err)
+		}
+		if lo.ContainsBy(pods, func(pod *corev1.Pod) bool { return external.HasScheduler(pod.Spec.SchedulerName) }) {
+			opts = append(opts, scheduler.WithExternalSimulation(external, pods))
+		} else {
+			external.CloseIdleConnections()
+		}
 	}
 
 	// Inject cluster-level default topology spread constraints (from --scheduler-config) into the scheduling-time pod

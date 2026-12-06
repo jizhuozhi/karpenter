@@ -306,6 +306,9 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 	if !results.AllNonPendingPodsScheduled() {
 		return NewSchedulingValidationError(errors.New(results.NonPendingPodSchedulingErrors()))
 	}
+	if cmd.Results.ExternalSimulationUsed && !results.ExternalSimulationUsed {
+		return NewSchedulingValidationError(fmt.Errorf("external scheduling simulation is no longer configured"))
+	}
 
 	// We want to ensure that the re-simulated scheduling using the current cluster state produces the same result.
 	// There are three possible options for the number of new candidates that we need to handle:
@@ -347,6 +350,9 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 	// as expensive or possibly more so we shouldn't validate.
 	if !instanceTypesAreSubset(cmd.Replacements[0].InstanceTypeOptions, results.NewNodeClaims[0].InstanceTypeOptions) {
 		return NewSchedulingValidationError(fmt.Errorf("scheduling simulation produced new results"))
+	}
+	if results.ExternalSimulationUsed && !cmd.Replacements[0].ExternalLaunchOptionsSubsetOf(results.NewNodeClaims[0]) {
+		return NewSchedulingValidationError(fmt.Errorf("external scheduling simulation produced different launch options"))
 	}
 
 	// Now we know:

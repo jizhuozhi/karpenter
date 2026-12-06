@@ -102,6 +102,7 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	externalSimulation        *externalSimulation
 }
 
 type Options = option.Function[options]
@@ -223,6 +224,7 @@ func NewScheduler(
 		cachedOwnerResolutions:    prediction.OwnerResolutions{},
 		deletingPodUIDs:           deletingPodUIDs,
 		predictionStore:           predictionStore,
+		externalSimulation:        resolved.externalSimulation,
 	}
 
 	npByName := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
@@ -242,6 +244,9 @@ func NewScheduler(
 	}
 	s.deletingNodeNames = deletingNodeNames
 	s.calculateExistingNodeClaims(ctx, stateNodes, daemonSetPods, nodeToNodePool, resolved.enforceConsolidateAfter)
+	if s.externalSimulation != nil {
+		s.initializeExternalSimulation(stateNodes)
+	}
 	return s
 }
 
@@ -295,6 +300,7 @@ type Scheduler struct {
 	cachedOwnerResolutions prediction.OwnerResolutions
 	deletingPodUIDs        sets.Set[types.UID] // pods being rescheduled off their nodes, the only ones predictions apply to
 	predictionStore        *prediction.Store
+	externalSimulation     *externalSimulation
 }
 
 // DRAError indicates a pod will not be attempted to be scheduled because it has Dynamic Resource Allocation requirements
@@ -322,6 +328,7 @@ type Results struct {
 	ExistingNodes              []*ExistingNode
 	PodErrors                  map[*corev1.Pod]error
 	DRAClaimAllocationMetadata map[types.NamespacedName]*dynamicresources.ResourceClaimAllocationMetadata
+	ExternalSimulationUsed     bool
 }
 
 // Record sends eventing and log messages back for the results that were produced from a scheduling run
@@ -471,11 +478,33 @@ func (r Results) TruncateInstanceTypes(ctx context.Context, maxInstanceTypes int
 			validNewNodeClaims = append(validNewNodeClaims, newNodeClaim)
 		}
 	}
+	// External preflight approved the shared scenario, including every virtual
+	// node. Dropping a claim invalidates that proof even for pods assigned to
+	// other nodes (e.g. custom cross-node affinity or gang scheduling).
+	if r.ExternalSimulationUsed && len(validNewNodeClaims) != len(r.NewNodeClaims) {
+		for _, n := range r.NewNodeClaims {
+			for _, p := range n.Pods {
+				r.PodErrors[p] = fmt.Errorf("external scheduling scenario changed during instance type truncation")
+			}
+		}
+		for _, n := range r.ExistingNodes {
+			for _, p := range n.Pods {
+				r.PodErrors[p] = fmt.Errorf("external scheduling scenario changed during instance type truncation")
+			}
+		}
+		r.NewNodeClaims = nil
+		r.ExistingNodes = nil
+		r.DRAClaimAllocationMetadata = nil
+		return r
+	}
 	r.NewNodeClaims = validNewNodeClaims
 	return r
 }
 
 func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, error) {
+	if s.externalSimulation != nil {
+		defer s.externalSimulation.client.CloseIdleConnections()
+	}
 	defer metrics.Measure(DurationSeconds, map[string]string{ControllerLabel: injection.GetControllerName(ctx)})()
 	// We loop trying to schedule unschedulable pods as long as we are making progress.  This solves a few
 	// issues including pods with affinity to another pod in the batch. We could topo-sort to solve this, but it wouldn't
@@ -512,7 +541,9 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 		// If we don't schedule it, we store the original pod (with preferences)
 		// in the queue and give ourselves another chance to schedule it later
 		if err := s.trySchedule(ctx, pod.DeepCopy()); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
+			// External request deadlines are pod scheduling errors. Only the
+			// enclosing Solve deadline ends the scheduling loop.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				log.FromContext(ctx).V(1).WithValues("duration", s.clock.Since(startTime).Truncate(time.Second), "scheduling-id", string(s.uuid)).Info("scheduling simulation timed out")
 				break
 			}
@@ -530,6 +561,7 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	UnfinishedWorkSeconds.Delete(map[string]string{ControllerLabel: injection.GetControllerName(ctx), schedulingIDLabel: string(s.uuid)})
 	for _, m := range s.newNodeClaims {
 		m.FinalizeScheduling(s.draDriversForNodeClaim(m)...)
+		m.externalFilter = nil
 	}
 
 	controllerName := injection.GetControllerName(ctx)
@@ -541,9 +573,10 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	}
 
 	results := Results{
-		NewNodeClaims: s.newNodeClaims,
-		ExistingNodes: s.existingNodes,
-		PodErrors:     podErrors,
+		NewNodeClaims:          s.newNodeClaims,
+		ExistingNodes:          s.existingNodes,
+		PodErrors:              podErrors,
+		ExternalSimulationUsed: s.externalSimulation != nil,
 	}
 	if s.allocator != nil {
 		results.DRAClaimAllocationMetadata = lo.MapKeys(
@@ -640,27 +673,42 @@ func (s *Scheduler) add(ctx context.Context, pod *corev1.Pod) error {
 		return err
 	}
 	// first try to schedule against an in-flight real node
-	if err := s.addToExistingNode(ctx, pod, volumes); err == nil {
+	existingErr := s.addToExistingNode(ctx, pod, volumes)
+	if existingErr == nil {
 		return nil
 	}
 	// Consider using https://pkg.go.dev/container/heap
 	sort.Slice(s.newNodeClaims, func(a, b int) bool { return len(s.newNodeClaims[a].Pods) < len(s.newNodeClaims[b].Pods) })
 
 	// Pick existing node that we are about to create
-	if err := s.addToInflightNode(ctx, pod, volumes); err == nil {
+	inflightErr := s.addToInflightNode(ctx, pod, volumes)
+	if inflightErr == nil {
 		return nil
 	}
 	if len(s.nodeClaimTemplates) == 0 {
-		return fmt.Errorf("nodepool requirements filtered out all available instance types")
+		err = fmt.Errorf("nodepool requirements filtered out all available instance types")
+	} else {
+		err = s.addToNewNodeClaim(ctx, pod, volumes)
 	}
-	err = s.addToNewNodeClaim(ctx, pod, volumes)
 	if err == nil {
 		return nil
+	}
+	if s.requiresExternalCheck(pod) {
+		return multierr.Combine(existingErr, inflightErr, err)
 	}
 	return err
 }
 
+func (s *Scheduler) canPlaceOnExistingNode(n *ExistingNode, p *corev1.Pod) bool {
+	// Candidate pods cannot target nodes still under consolidateAfter. Pending
+	// pods and pods from already-deleting nodes are exempt.
+	return !n.isUnderConsolidateAfter || pod.IsPending(p) || s.deletingNodeNames.Has(p.Spec.NodeName)
+}
+
 func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volumes scheduling.Volumes) error {
+	if s.requiresExternalCheck(p) {
+		return s.addToExistingNodeWithExternalSimulation(ctx, p, volumes)
+	}
 	idx := math.MaxInt
 	var mu sync.Mutex
 
@@ -669,9 +717,7 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	var allocationResult *dynamicresources.AllocationResult
 
 	parallelizeUntil(s.numConcurrentReconciles, len(s.existingNodes), func(i int) bool {
-		if s.existingNodes[i].isUnderConsolidateAfter && (!pod.IsPending(p) && !s.deletingNodeNames.Has(p.Spec.NodeName)) {
-			// We shouldn't try to schedule candidate pods onto nodes that are under consolidate after.
-			// Pending pods and pods from deleting nodes are exempt.
+		if !s.canPlaceOnExistingNode(s.existingNodes[i], p) {
 			return true
 		}
 		r, result, err := s.existingNodes[i].CanAdd(ctx, p, s.cachedPodData[p.UID], volumes, s.allocator)
@@ -694,6 +740,7 @@ func (s *Scheduler) addToExistingNode(ctx context.Context, p *corev1.Pod, volume
 	// If we set the existingNode to something valid, this means that we successfully scheduled to one of these nodes
 	if existingNode != nil {
 		existingNode.Add(ctx, p, s.cachedPodData[p.UID], requirements, volumes, allocationResult)
+		s.recordExternalPlacement(p, externalNodeName(existingNode.StateNode))
 		return nil
 	}
 	return fmt.Errorf("failed scheduling pod to existing nodes")
@@ -708,8 +755,15 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 	var updatedInstanceTypes []*cloudprovider.InstanceType
 	var offeringsToReserve []*cloudprovider.Offering
 	var allocationResult *dynamicresources.AllocationResult
+	var errs []error
+	if s.requiresExternalCheck(pod) {
+		errs = make([]error, len(s.newNodeClaims))
+	}
 	parallelizeUntil(s.numConcurrentReconciles, len(s.newNodeClaims), func(i int) bool {
 		r, its, ofr, result, err := s.newNodeClaims[i].CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, false, s.allocator)
+		if errs != nil {
+			errs[i] = err
+		}
 		if err == nil {
 			mu.Lock()
 			defer mu.Unlock()
@@ -730,7 +784,11 @@ func (s *Scheduler) addToInflightNode(ctx context.Context, pod *corev1.Pod, volu
 	})
 	if inflightNodeClaim != nil {
 		inflightNodeClaim.Add(ctx, pod, s.cachedPodData[pod.UID], updatedRequirements, updatedInstanceTypes, volumes, offeringsToReserve, allocationResult, s.allocator)
+		s.recordExternalPlacement(pod, inflightNodeClaim.hostname)
 		return nil
+	}
+	if err := multierr.Combine(errs...); err != nil {
+		return err
 	}
 	return fmt.Errorf("failed scheduling pod to inflight nodes")
 }
@@ -769,6 +827,9 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 			}
 		}
 		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
+		if s.externalSimulation != nil {
+			nodeClaim.externalFilter = s.filterNodeClaim
+		}
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
 			errs[i] = err
@@ -826,6 +887,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		// we will launch this nodeClaim and need to track its maximum possible resource usage against our remaining resources
 		newNodeClaim.Add(ctx, pod, s.cachedPodData[pod.UID], updatedRequirements, updatedInstanceTypes, volumes, offeringsToReserve, allocationResult, s.allocator)
 		s.newNodeClaims = append(s.newNodeClaims, newNodeClaim)
+		s.recordExternalPlacement(pod, newNodeClaim.hostname)
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
 	}
@@ -1004,6 +1066,7 @@ func parallelizeUntil(workers, pieces int, doWorkPiece func(int) bool) {
 type DaemonOverheadGroup struct {
 	InstanceTypes  []*cloudprovider.InstanceType
 	DaemonOverhead corev1.ResourceList
+	DaemonPods     []*corev1.Pod
 	HostPortUsage  *scheduling.HostPortUsage
 }
 
@@ -1017,6 +1080,9 @@ func buildDaemonOverheadGroups(ctx context.Context, store *prediction.Store, nod
 			compatible := lo.Filter(daemonSetPods, func(p *corev1.Pod, _ int) bool {
 				if pod.HasDRARequirements(p) && karpopts.FromContext(ctx).IgnoreDRARequests {
 					return false
+				}
+				if karpopts.FromContext(ctx).FeatureGates.SchedulerSimulation {
+					p = p.DeepCopy()
 				}
 				return isDaemonPodCompatible(nct, it, p)
 			})
@@ -1039,6 +1105,7 @@ func buildDaemonOverheadGroups(ctx context.Context, store *prediction.Store, nod
 				groups[key] = &DaemonOverheadGroup{
 					InstanceTypes:  []*cloudprovider.InstanceType{it},
 					DaemonOverhead: overhead,
+					DaemonPods:     compatible,
 					HostPortUsage:  hostPortUsage,
 				}
 			}
