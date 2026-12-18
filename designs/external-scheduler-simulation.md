@@ -30,6 +30,8 @@ spec:
 
 The service certificate must cover `numa-simulation.kube-system.svc`. For a service address outside the cluster, use `spec.clientConfig.url` with an absolute HTTPS URL. The service receives full Pod specifications for simulated placements. Limit writes to this CRD to trusted administrators and restrict access to the service to the Karpenter deployment.
 
+By default, Karpenter verifies each server's certificate chain and hostname using the system trust store or the configured `caBundle`. For an isolated test with synthetic workloads, `spec.clientConfig.noVerify: true` disables both checks only for that endpoint. Omit `caBundle` when enabling this option. HTTPS is still mandatory, proxies are disabled, and redirects are rejected. An impersonating server could read Pod specifications and supply false placement decisions. Use verified TLS for production.
+
 ## HTTPS protocol
 
 The client sends an HTTPS POST with a JSON object and expects one JSON response. The shared Go types are in `pkg/scheduling/simulation/protocol.go`. The request must be side-effect-free. No real Pods should be bound and no capacity should be reserved outside the evaluation.

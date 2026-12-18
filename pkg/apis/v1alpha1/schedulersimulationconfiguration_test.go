@@ -44,6 +44,7 @@ var _ = Describe("SchedulerSimulationConfiguration", func() {
 	It("should default service and failure handling configuration", func() {
 		Expect(env.Client.Create(ctx, config)).To(Succeed())
 		Expect(config.Spec.ClientConfig.Protocol).To(HaveValue(Equal(v1alpha1.SchedulerSimulationProtocolHTTPS)))
+		Expect(config.Spec.ClientConfig.NoVerify).To(BeFalse())
 		Expect(config.Spec.ClientConfig.Service.Port).To(HaveValue(Equal(v1alpha1.DefaultSchedulerSimulationServicePort)))
 		Expect(config.Spec.ClientConfig.Service.Path).To(HaveValue(Equal(v1alpha1.DefaultSchedulerSimulationServicePath)))
 		Expect(config.Spec.TimeoutSeconds).To(HaveValue(Equal(v1alpha1.DefaultSchedulerSimulationTimeoutSeconds)))
@@ -56,6 +57,12 @@ var _ = Describe("SchedulerSimulationConfiguration", func() {
 		Expect(env.Client.Create(ctx, config)).To(Succeed())
 	})
 
+	It("should allow explicit noVerify with an empty caBundle", func() {
+		config.Spec.ClientConfig.NoVerify = true
+		Expect(env.Client.Create(ctx, config)).To(Succeed())
+		Expect(config.Spec.ClientConfig.NoVerify).To(BeTrue())
+	})
+
 	DescribeTable("should reject invalid configuration",
 		func(mutate func(*v1alpha1.SchedulerSimulationConfigurationSpec)) {
 			mutate(&config.Spec)
@@ -63,6 +70,10 @@ var _ = Describe("SchedulerSimulationConfiguration", func() {
 		},
 		Entry("missing destination", func(spec *v1alpha1.SchedulerSimulationConfigurationSpec) {
 			spec.ClientConfig.Service = nil
+		}),
+		Entry("noVerify with non-empty caBundle", func(spec *v1alpha1.SchedulerSimulationConfigurationSpec) {
+			spec.ClientConfig.NoVerify = true
+			spec.ClientConfig.CABundle = []byte("ca")
 		}),
 		Entry("both a Service and URL", func(spec *v1alpha1.SchedulerSimulationConfigurationSpec) {
 			spec.ClientConfig.URL = new("https://scheduler.example.com")

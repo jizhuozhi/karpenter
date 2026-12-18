@@ -37,6 +37,7 @@ const (
 
 // SchedulerSimulationClientConfig identifies the simulation server and specifies how Karpenter connects to it.
 // +kubebuilder:validation:XValidation:rule="has(self.service) != has(self.url)",message="exactly one of service and url must be specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.noVerify) || !self.noVerify || !has(self.caBundle) || size(self.caBundle) == 0",message="noVerify cannot be true with a non-empty caBundle"
 type SchedulerSimulationClientConfig struct {
 	// protocol specifies the transport for simulation requests.
 	// +default="HTTPS"
@@ -56,9 +57,16 @@ type SchedulerSimulationClientConfig struct {
 	URL *string `json:"url,omitempty"`
 
 	// caBundle contains PEM-encoded certificates used to verify the server's TLS certificate.
-	// If empty, Karpenter uses the system trust store.
+	// If empty, verification uses the system trust store unless noVerify is true.
 	// +optional
 	CABundle []byte `json:"caBundle,omitempty"`
+
+	// noVerify disables TLS certificate chain and hostname verification for this
+	// endpoint only. HTTPS remains required. This can expose Pod specifications
+	// to an impersonating server. Use only for isolated tests without a caBundle.
+	// +default=false
+	// +optional
+	NoVerify bool `json:"noVerify,omitempty"`
 }
 
 // SchedulerSimulationServiceReference identifies a Kubernetes Service exposing the simulation API.

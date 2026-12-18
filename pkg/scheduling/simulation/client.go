@@ -145,7 +145,13 @@ func newEndpoint(spec v1alpha1.SchedulerSimulationConfigurationSpec) (string, *h
 	if err != nil {
 		return "", nil, err
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.NoVerify && len(cfg.CABundle) != 0 {
+		return "", nil, fmt.Errorf("noVerify cannot be true with a non-empty caBundle")
+	}
+	tlsConfig := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: cfg.NoVerify, //nolint:gosec // Explicit, endpoint-local opt-in for isolated tests.
+	}
 	if len(cfg.CABundle) != 0 {
 		certPool := x509.NewCertPool()
 		if !certPool.AppendCertsFromPEM(cfg.CABundle) {
@@ -154,9 +160,8 @@ func newEndpoint(spec v1alpha1.SchedulerSimulationConfigurationSpec) (string, *h
 		tlsConfig.RootCAs = certPool
 	}
 
-	// Use a dedicated transport without environment proxies. The simulation
-	// request can contain workloads and must be sent only to the configured
-	// endpoint over verified TLS.
+	// Keep TLS settings local to this endpoint. Never forward workload
+	// specifications to environment proxies or follow redirects.
 	transport := &http.Transport{
 		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:        tlsConfig,

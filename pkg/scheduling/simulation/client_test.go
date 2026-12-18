@@ -190,6 +190,60 @@ func TestEvaluateHTTPS(t *testing.T) {
 	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok {
 		t.Fatalf("expected certificate verification error, got %v", err)
 	}
+	// Exercise both chain verification and hostname verification with a
+	// certificate for simulator.example.test on a different DNS name.
+	wrongHost := "https://other.example.test/v1/simulate"
+	wrongName := testClient(t, configuration("numa-scheduler", v1alpha1.SchedulerSimulationConfigurationSpec{
+		ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{URL: &wrongHost, CABundle: caBundle},
+	}))
+	attachTLSPipe(wrongName, cert, handler)
+	if _, err := wrongName.Evaluate(t.Context(), testRequest()); !errors.As(err, new(x509.HostnameError)) {
+		t.Fatalf("expected hostname mismatch, got %v", err)
+	}
+	noVerify := testClient(t, configuration("numa-scheduler", v1alpha1.SchedulerSimulationConfigurationSpec{
+		ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{URL: &wrongHost, NoVerify: true},
+	}))
+	attachTLSPipe(noVerify, cert, handler)
+	if _, err := noVerify.Evaluate(t.Context(), testRequest()); err != nil {
+		t.Fatalf("explicit noVerify should accept the test certificate: %v", err)
+	}
+}
+
+func TestNoVerifyEndpointTLS(t *testing.T) {
+	url := "https://simulator.example.test/v1/simulate"
+	c := testClient(t,
+		configuration("verified", v1alpha1.SchedulerSimulationConfigurationSpec{
+			ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{URL: &url},
+		}),
+		configuration("test-only", v1alpha1.SchedulerSimulationConfigurationSpec{
+			ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{URL: &url, NoVerify: true},
+		}),
+	)
+	for name, e := range c.endpoints {
+		if e.err != nil || e.url != url {
+			t.Fatalf("%s: invalid endpoint %q: %v", name, e.url, e.err)
+		}
+		tr := e.client.Transport.(*http.Transport)
+		if tr.TLSClientConfig.InsecureSkipVerify != (name == "test-only") {
+			t.Fatalf("%s: TLS verification setting leaked between endpoints", name)
+		}
+		if tr.Proxy != nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 || e.client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+			t.Fatalf("%s: request protections changed", name)
+		}
+	}
+	_, ca := testCertificate(t)
+	if _, _, err := newEndpoint(v1alpha1.SchedulerSimulationConfigurationSpec{
+		ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{
+			URL: &url, NoVerify: true, CABundle: ca,
+		},
+	}); err == nil || !strings.Contains(err.Error(), "noVerify") {
+		t.Fatalf("expected noVerify/caBundle conflict, got %v", err)
+	}
+	if _, _, err := newEndpoint(v1alpha1.SchedulerSimulationConfigurationSpec{
+		ClientConfig: &v1alpha1.SchedulerSimulationClientConfig{URL: new("http://example.test"), NoVerify: true},
+	}); err == nil {
+		t.Fatal("noVerify must not enable plaintext HTTP")
+	}
 }
 
 // Attach an in-memory TLS peer to exercise the actual TLS transport and HTTP

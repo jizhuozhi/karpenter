@@ -55,9 +55,16 @@ spec:
                   caBundle:
                     description: |-
                       caBundle contains PEM-encoded certificates used to verify the server's TLS certificate.
-                      If empty, Karpenter uses the system trust store.
+                      If empty, verification uses the system trust store unless noVerify is true.
                     format: byte
                     type: string
+                  noVerify:
+                    default: false
+                    description: |-
+                      noVerify disables TLS certificate chain and hostname verification for this
+                      endpoint only. HTTPS remains required. This can expose Pod specifications
+                      to an impersonating server. Use only for isolated tests without a caBundle.
+                    type: boolean
                   protocol:
                     default: HTTPS
                     description: protocol specifies the transport for simulation requests.
@@ -107,6 +114,9 @@ spec:
                 x-kubernetes-validations:
                 - message: exactly one of service and url must be specified
                   rule: has(self.service) != has(self.url)
+                - message: noVerify cannot be true with a non-empty caBundle
+                  rule: '!has(self.noVerify) || !self.noVerify || !has(self.caBundle)
+                    || size(self.caBundle) == 0'
               failurePolicy:
                 default: Fail
                 description: |-
