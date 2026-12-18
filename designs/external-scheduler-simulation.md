@@ -95,3 +95,16 @@ The client enforces these verdicts while searching existing nodes and narrowing 
 `Fail` rejects candidates when the service returns `Unknown`, times out, or produces an invalid response. `Ignore` can use the built-in fit checks for those candidates. An explicit `Unschedulable` verdict always rejects the candidate. Keep `Fail` for profiles whose hard constraints require external validation.
 
 The results apply to the hypothetical state at evaluation time. The service needs current topology data and must simulate any state consulted by its plugins, including private CRDs and reservations. A scheduler that reads only real cluster state cannot infer the topology of a hypothetical node. The adapter should report `Unknown` in this case. Successful preflight cannot reserve capacity in the production scheduler or predict kubelet admission after unrelated changes.
+
+## Optional NUMA snapshot validation
+
+This branch requires the `topology-aware-scheduler` endpoint to return one
+nonempty `X-NUMA-Snapshot` header on every successful evaluation. Deploy the
+scheduler service on all replicas before enabling this client. Keep
+`failurePolicy: Fail` to reject missing or changed snapshot identifiers.
+A failed validation invalidates later responses for that simulation ID in
+the same client. It cannot undo earlier decisions. Other scheduler profiles
+continue to use the standard response protocol.
+
+For the matching in-process scheduler service see the
+[NUMA deployment guide](https://github.com/jizhuozhi/scheduler-plugins/tree/codex/numa-simulation/docs/numa-simulation).

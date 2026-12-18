@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -46,16 +47,20 @@ const (
 )
 
 type endpoint struct {
-	url      string
-	client   *http.Client
-	fallback bool
-	err      error
+	url           string
+	client        *http.Client
+	fallback      bool
+	err           error
+	checkSnapshot func(string, http.Header) error
 }
 
-// Client is a snapshot of the configured simulation endpoints. It is immutable
-// after construction and supports concurrent candidate evaluations.
+// Client keeps a fixed set of endpoints and supports concurrent evaluations.
+// A new Client is constructed per simulation. Snapshot pins are discarded with
+// that Client, never shared across solves or reset by closing idle connections.
 type Client struct {
-	endpoints map[string]endpoint
+	endpoints     map[string]endpoint
+	numaMu        sync.Mutex
+	numaSnapshots map[string]string
 }
 
 // NewClient loads the scheduler-specific configurations once per simulation.
@@ -116,11 +121,42 @@ func (c *Client) Evaluate(ctx context.Context, req Request) ([]Result, error) {
 		return nil, fmt.Errorf("scheduler simulation is not configured for %q", req.SchedulerName)
 	}
 	e := c.endpoints[req.SchedulerName]
+	if req.SchedulerName == "topology-aware-scheduler" {
+		e.checkSnapshot = c.pinNUMASnapshot
+	}
 	results, err := e.evaluate(ctx, req)
 	if err != nil {
 		return nil, serrors.Wrap(fmt.Errorf("evaluating scheduler simulation, %w", err), "SchedulerSimulationConfiguration", klog.KRef("", req.SchedulerName))
 	}
 	return results, nil
+}
+
+// pinNUMASnapshot runs after response validation, outside all network I/O.
+// An empty stored value permanently rejects this simulation, including
+// responses still in flight from the original server during a leader change.
+// Keep failurePolicy: Fail to prevent the caller from falling back on errors.
+func (c *Client) pinNUMASnapshot(id string, header http.Header) error {
+	const key = "X-NUMA-Snapshot"
+	c.numaMu.Lock()
+	defer c.numaMu.Unlock()
+	if c.numaSnapshots == nil {
+		c.numaSnapshots = make(map[string]string)
+	}
+	pin, seen := c.numaSnapshots[id]
+	if seen && pin == "" {
+		return fmt.Errorf("simulation invalidated by an earlier %s error", key)
+	}
+	values := header.Values(key)
+	if len(values) != 1 || values[0] == "" || strings.ContainsAny(values[0], ", \t\r\n") {
+		c.numaSnapshots[id] = ""
+		return fmt.Errorf("simulation response must contain one non-empty %s token", key)
+	}
+	if seen && pin != values[0] {
+		c.numaSnapshots[id] = ""
+		return fmt.Errorf("simulation response %s changed within a simulation", key)
+	}
+	c.numaSnapshots[id] = values[0]
+	return nil
 }
 
 func newEndpoint(spec v1alpha1.SchedulerSimulationConfigurationSpec) (string, *http.Client, error) {
@@ -295,6 +331,11 @@ func (e endpoint) evaluate(ctx context.Context, req Request) ([]Result, error) {
 	}
 	if len(response.Results) != len(expected) {
 		return nil, fmt.Errorf("simulation response is missing alternatives")
+	}
+	if e.checkSnapshot != nil {
+		if err := e.checkSnapshot(req.SimulationID, resp.Header); err != nil {
+			return nil, err
+		}
 	}
 	return results, nil
 }

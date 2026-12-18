@@ -18,6 +18,7 @@ package simulation
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -33,6 +34,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -368,6 +370,114 @@ func TestEvaluateCancellation(t *testing.T) {
 	defer cancel()
 	if _, err := e.evaluate(ctx, testRequest()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context deadline exceeded, got %v", err)
+	}
+}
+
+// Supply response headers in memory while exercising the full Evaluate path.
+func snapshotClient(t *testing.T, tokens func(Request) []string) *Client {
+	t.Helper()
+	spec := v1alpha1.SchedulerSimulationConfigurationSpec{
+		ClientConfig:  &v1alpha1.SchedulerSimulationClientConfig{URL: new("https://example.test/simulate")},
+		FailurePolicy: new(v1alpha1.SchedulerSimulationFailurePolicyIgnore),
+	}
+	c := testClient(t, configuration("topology-aware-scheduler", spec), configuration("numa-scheduler", spec))
+	for _, e := range c.endpoints {
+		e.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var req Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			h := make(http.Header)
+			for _, token := range tokens(req) {
+				h.Add("X-NUMA-Snapshot", token)
+			}
+			response := Response{APIVersion: APIVersion, SimulationID: req.SimulationID}
+			for _, a := range req.Alternatives {
+				response.Results = append(response.Results, Result{ID: a.ID, Status: StatusSchedulable})
+			}
+			body, err := json.Marshal(response)
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(bytes.NewReader(body))}, nil
+		})
+	}
+	return c
+}
+
+func TestNUMASnapshotPin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+	}{
+		{"missing", nil}, {"blank", []string{" "}}, {"duplicate", []string{"a", "a"}},
+		{"merged", []string{"a,b"}}, {"changed", []string{"b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := testRequest()
+			req.SchedulerName = "topology-aware-scheduler"
+			tokens := []string{"a"}
+			c := snapshotClient(t, func(Request) []string { return tokens })
+			if !c.AllowsFallback(req.SchedulerName) {
+				t.Fatal("pinning must preserve the caller's configured failure policy")
+			}
+			for range 2 {
+				if _, err := c.Evaluate(t.Context(), req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, next := range [][]string{tc.values, {"a"}} {
+				tokens = next
+				results, err := c.Evaluate(t.Context(), req)
+				if err == nil || !strings.Contains(err.Error(), "X-NUMA-Snapshot") || results != nil {
+					t.Fatalf("expected snapshot rejection, got %+v, %v", results, err)
+				}
+			}
+			tokens = nil
+			if _, err := c.Evaluate(t.Context(), testRequest()); err != nil {
+				t.Fatalf("unrelated profile affected: %v", err)
+			}
+			tokens = []string{"b"}
+			fresh := snapshotClient(t, func(Request) []string { return tokens })
+			if _, err := fresh.Evaluate(t.Context(), req); err != nil {
+				t.Fatalf("new client inherited previous pins: %v", err)
+			}
+			req.SimulationID = "other"
+			if _, err := c.Evaluate(t.Context(), req); err != nil {
+				t.Fatalf("other simulation affected: %v", err)
+			}
+		})
+	}
+}
+
+func TestNUMASnapshotConcurrentCandidates(t *testing.T) {
+	// Alternate between two simulated servers. A client can accept results
+	// from either server first, but it must never accept results from both.
+	c := snapshotClient(t, func(r Request) []string { return []string{r.Alternatives[0].ID} })
+	var wg sync.WaitGroup
+	accepted := make(chan string, 32)
+	for i := range cap(accepted) {
+		token := []string{"a", "b"}[i%2]
+		wg.Go(func() {
+			req := Request{SchedulerName: "topology-aware-scheduler", SimulationID: "concurrent", Alternatives: []Alternative{{ID: token}}}
+			if _, err := c.Evaluate(t.Context(), req); err == nil {
+				accepted <- token
+			} else if !strings.Contains(err.Error(), "X-NUMA-Snapshot") {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	close(accepted)
+	first, ok := <-accepted
+	if !ok {
+		t.Fatal("expected at least one successful evaluation")
+	}
+	for token := range accepted {
+		if token != first {
+			t.Fatal("one simulation accepted results from different snapshots")
+		}
 	}
 }
 
